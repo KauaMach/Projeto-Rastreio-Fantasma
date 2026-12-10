@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fantasmão UFPI — Onde está o circular?</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --txt:#e2e8f0; --mut:#94a3b8; --ok:#22c55e; --warn:#f59e0b; --bad:#ef4444; --acc:#38bdf8; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui, sans-serif; background:var(--bg); color:var(--txt); display:flex; flex-direction:column; height:100vh; }
+  header { padding:12px 16px; background:var(--card); }
+  header h1 { margin:0; font-size:18px; }
+  header small { color:var(--mut); }
+  #hero { padding:14px 16px; display:flex; gap:12px; align-items:center; }
+  select { flex:1; padding:10px; border-radius:10px; background:var(--card); color:var(--txt); border:1px solid #334155; font-size:15px; }
+  #eta { min-width:110px; text-align:center; background:var(--card); border-radius:12px; padding:8px; }
+  #eta b { display:block; font-size:34px; line-height:1; color:var(--acc); }
+  #eta span { font-size:12px; color:var(--mut); }
+  #map { flex:1; min-height:240px; }
+  #list { max-height:34vh; overflow:auto; padding:6px 16px 16px; }
+  .row { cursor:pointer; display:flex; justify-content:space-between; padding:8px 0; border-bottom:1px solid #334155; font-size:14px; }
+  .row.sel { color:var(--acc); font-weight:600; }
+  .crit { font-size:11px; color:var(--warn); margin-left:6px; }
+  .pill { font-size:11px; padding:2px 8px; border-radius:99px; }
+  .ok { background:#14532d; color:#bbf7d0; } .warn { background:#78350f; color:#fde68a; } .bad { background:#7f1d1d; color:#fecaca; }
+</style>
+</head>
+<body>
+<header>
+  <h1>👻 Fantasmão UFPI</h1>
+  <small id="status">Conectando…</small>
+</header>
+
+<div id="hero">
+  <select id="stopSel" aria-label="Sua parada"></select>
+  <div id="eta"><b id="etaNum">--</b><span id="etaTxt">min</span></div>
+</div>
+
+<div id="map"></div>
+<div id="list"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const REFRESH_MS = 30000;   // mesmo ritmo do envio do ESP32
+let route, map, busMarkers = {}, stopMarkers = {};
+let selected = null;
+try { selected = localStorage.getItem("fantasmao_stop"); } catch (e) {}
+
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const busIcon = L.divIcon({ html: "🚌", className: "", iconSize: [28, 28], iconAnchor: [14, 14] });
+
+async function init() {
+  try { route = await (await fetch("/api/route")).json(); }
+  catch (e) { document.getElementById("status").textContent = "Servidor offline. Recarregue a página."; return; }
+  map = L.map("map").setView(route.path[0], 16);
+  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+    { maxZoom: 19, attribution: "© OpenStreetMap" }).addTo(map);
+  const line = L.polyline([...route.path, route.path[0]], { color: "#38bdf8", weight: 4, opacity: .7 }).addTo(map);
+  map.fitBounds(line.getBounds(), { padding: [20, 20] });
+
+  const sel = document.getElementById("stopSel");
+  for (const st of route.stops) {
+    sel.add(new Option(st.name + (st.critical ? " ⚠" : ""), st.id));
+    stopMarkers[st.id] = L.circleMarker([st.lat, st.lon], {
+      radius: 7, color: st.critical ? "#f59e0b" : "#e2e8f0", fillOpacity: .9
+    }).addTo(map).bindTooltip(esc(st.name)).on("click", () => choose(st.id));
+  }
+  if (!route.stops.length) { document.getElementById("status").textContent = "Rota sem paradas: configure em /admin.html"; return; }
+  if (!selected || !route.stops.some(s => s.id === selected)) selected = route.stops[0].id;
+  sel.value = selected;
+  sel.onchange = () => choose(sel.value);
+  refresh();
+  setInterval(refresh, REFRESH_MS);
+}
+
+function choose(id) {
+  selected = id;
+  document.getElementById("stopSel").value = id;
+  try { localStorage.setItem("fantasmao_stop", id); } catch (e) {}
+  refresh();
+}
+
+function fmt(e) {
+  if (!e) return "--";
+  if (e.status === "na parada") return "agora";
+  return e.eta_min === 0 ? "<1 min" : e.eta_min + " min";
+}
+
+async function refresh() {
+  let state;
+  try {
+    const r = await fetch("/api/state");
+    if (!r.ok) throw new Error(r.status);
+    state = await r.json();
+  } catch (e) { document.getElementById("status").innerHTML = '<span class="pill bad">Servidor offline</span>'; return; }
+
+  const vs = state.vehicles;
+  const st = document.getElementById("status");
+  if (!vs.length) { st.innerHTML = '<span class="pill bad">Nenhum veículo transmitindo</span>'; }
+
+  // melhor veículo para a parada escolhida
+  let best = null;
+  for (const v of vs) {
+    const e = v.etas[selected];
+    if (e && (!best || e.eta_s < best.e.eta_s)) best = { v, e };
+    // marcador do ônibus
+    if (v.lat) {
+      if (!busMarkers[v.id]) busMarkers[v.id] = L.marker([v.lat, v.lon], { icon: busIcon }).addTo(map);
+      busMarkers[v.id].setLatLng([v.lat, v.lon])
+        .bindTooltip(`${esc(v.id)} · ${v.speed_kmh?.toFixed(0) ?? 0} km/h · ${v.sats ?? "?"} sat`);
+      busMarkers[v.id].setOpacity(v.status === "ok" || v.status === "fora da rota" ? 1 : .35);
+    }
+  }
+  // remove do mapa ônibus que o servidor esqueceu
+  for (const id of Object.keys(busMarkers))
+    if (!vs.some(v => v.id === id)) { map.removeLayer(busMarkers[id]); delete busMarkers[id]; }
+  if (vs.length) {
+    const v = best?.v ?? vs[0], cls = v.status === "ok" ? "ok" : v.status === "fora da rota" ? "warn" : "bad";
+    const quando = v.age_s == null ? "aguardando GPS com boa precisão" : `atualizado há ${v.age_s}s`;
+    st.innerHTML = `<span class="pill ${cls}">${esc(v.status)}</span> ${quando} · ${v.speed_kmh?.toFixed(0) ?? 0} km/h`;
+  }
+
+  const num = document.getElementById("etaNum"), txt = document.getElementById("etaTxt");
+  if (!best) { num.textContent = "--"; txt.textContent = "sem previsão"; }
+  else if (best.e.status === "na parada") { num.textContent = "🚏"; txt.textContent = "está na parada"; }
+  else { num.textContent = best.e.eta_min === 0 ? "<1" : best.e.eta_min; txt.textContent = `min · ${best.e.distance_m} m`; }
+
+  // lista de todas as paradas, na ordem em que o ônibus vai passar
+  const ref = best?.v ?? vs.find(v => Object.keys(v.etas).length);
+  const stops = [...route.stops];
+  if (ref) stops.sort((a, b) => (ref.etas[a.id]?.eta_s ?? 1e9) - (ref.etas[b.id]?.eta_s ?? 1e9));
+  document.getElementById("list").innerHTML = stops.map(s => `
+    <div class="row ${s.id === selected ? "sel" : ""}" data-id="${esc(s.id)}">
+      <span>${esc(s.name)}${s.critical ? '<span class="crit">alto fluxo</span>' : ""}</span>
+      <span>${ref ? fmt(ref.etas[s.id]) : "--"}</span>
+    </div>`).join("");
+}
+document.getElementById("list").addEventListener("click", e => {
+  const row = e.target.closest(".row");
+  if (row) choose(row.dataset.id);
+});
+init();
+</script>
+</body>
+</html>

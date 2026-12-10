@@ -1,0 +1,29 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+server/logs/
+server/data/*.tmp
+# senha do hotspot: use config.example.h como modelo
+firmware/fantasmao_tracker/config.h
+
+# segredos e dependências
+.env
+.env.*
+!.env.example
+node_modules/
+mobile/node_modules/
+mobile/.expo/
+mobile/android/
+mobile/ios/
+google-services.json
+*.keystore
+.deno/
+supabase/.temp/
+supabase/.branches/
+
+# arquivo morto local (segredos, rotas antigas, build gerado): nunca versionar
+_arq/
+*.apk
+.github/modernize/

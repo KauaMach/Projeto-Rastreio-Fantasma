@@ -1,0 +1,17 @@
+# Configuração do Supabase CLI (https://supabase.com/docs/guides/local-development/cli/config)
+project_id = "fantasmao-gps"
+
+# As três funções fazem a PRÓPRIA verificação (por isso verify_jwt = false). Assim funcionam tanto com a
+# chave anon (JWT, formato antigo) quanto com a "publishable key" (formato novo, que não é JWT).
+
+# ESP32: não tem login do Supabase; protegido pela chave X-API-Key (secret INGEST_KEY).
+[functions.ingest]
+verify_jwt = false
+
+# App Android: o push token do celular é a "senha" dos próprios alertas.
+[functions.alerts]
+verify_jwt = false
+
+# Editor de rota: a função valida o usuário logado (auth.getUser) e confere se está em `admins`.
+[functions.save-route]
+verify_jwt = false

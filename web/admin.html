@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fantasmão — Editor de rota</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  body { margin:0; font-family:system-ui, sans-serif; display:flex; height:100vh; height:100dvh; }
+  #side { width:340px; padding:12px; overflow:auto; background:#f8fafc; border-right:1px solid #ddd; font-size:14px; }
+  #map { flex:1; }
+  button { padding:7px 10px; margin:2px 0; cursor:pointer; }
+  button.on { background:#0ea5e9; color:#fff; border:none; }
+  .stop { border:1px solid #ddd; border-radius:8px; padding:6px; margin:6px 0; background:#fff; }
+  .stop input[type=text], .stop input[type=number] { width:100%; margin:2px 0; }
+  #login input { width:100%; margin:3px 0; padding:6px; box-sizing:border-box; }
+  #err { color:#b91c1c; } #warn { color:#b45309; padding-left:18px; }
+  @media (max-width:700px){ body{flex-direction:column} #side{width:100%; height:45vh} }
+</style>
+</head>
+<body>
+<div id="side">
+  <h3 style="margin:4px 0">Editor de rota</h3>
+
+  <form id="login" style="display:none">
+    <p style="color:#555;margin:4px 0">Entre com o usuário administrador (criado no painel do Supabase).</p>
+    <input id="email" type="email" placeholder="e-mail" autocomplete="username" required>
+    <input id="pass" type="password" placeholder="senha" autocomplete="current-password" required>
+    <button type="submit" class="on">Entrar</button>
+    <p id="loginErr" style="color:#b91c1c"></p>
+  </form>
+
+  <div id="editor" style="display:none">
+    <p style="color:#555;margin:4px 0">Clique no mapa para adicionar. Arraste para mover. Clique com o botão direito (ou toque longo) para apagar.</p>
+    <div>
+      <button id="mPath" class="on">✏️ Trajeto</button>
+      <button id="mStop">🚏 Paradas</button>
+      <button id="undo">↶ Desfazer ponto</button>
+      <button id="clear">Limpar trajeto</button>
+    </div>
+    <p>Comprimento: <b id="len">0</b> m · pontos: <b id="npts">0</b></p>
+    <label>Velocidade média (km/h) <input id="cruise" type="number" step="0.5" min="1" style="width:70px"></label>
+    <div id="stops"></div>
+    <hr>
+    <button id="save" style="margin-top:6px">💾 Salvar</button>
+    <button id="dl">⬇ Baixar route.json</button>
+    <button id="logout">Sair</button>
+    <p id="msg"></p>
+    <ul id="warn"></ul>
+  </div>
+  <p id="err"></p>
+</div>
+<div id="map"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script type="module">
+import { SUPABASE_URL, SUPABASE_KEY } from "./config.js";
+import { createClientFor, isConfigured } from "./lib/live.js";
+import { Route } from "./lib/eta.js";
+
+const $ = (id) => document.getElementById(id);
+const EMPTY = { name: "Fantasmão - Circular UFPI", config: { cruise_speed_kmh: 18 }, path: [], stops: [] };
+
+let sb, data, mode = "path", pathMarkers = [], stopMarkers = [], line;
+const map = L.map("map").setView([-5.0567, -42.7970], 16);
+L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 20, attribution: "© OpenStreetMap" }).addTo(map);
+const small = L.divIcon({ className: "", html: '<div style="width:12px;height:12px;border-radius:50%;background:#0ea5e9;border:2px solid #fff"></div>', iconSize: [12, 12], iconAnchor: [6, 6] });
+const stopIcon = (c) => L.divIcon({ className: "", html: `<div style="font-size:22px">${c ? "🟧" : "🚏"}</div>`, iconSize: [24, 24], iconAnchor: [12, 12] });
+
+function hav(a, b) { const R = 6371000, r = Math.PI / 180, dl = (b[0]-a[0])*r, dn = (b[1]-a[1])*r;
+  const x = Math.sin(dl/2)**2 + Math.cos(a[0]*r)*Math.cos(b[0]*r)*Math.sin(dn/2)**2; return 2*R*Math.asin(Math.sqrt(x)); }
+
+function redraw() {
+  const pts = data.path;
+  if (line) map.removeLayer(line);
+  line = L.polyline(pts.length ? [...pts, pts[0]] : [], { color: "#0ea5e9", weight: 4 }).addTo(map);
+  let len = 0; for (let i = 0; i < pts.length; i++) len += hav(pts[i], pts[(i + 1) % pts.length]);
+  $("len").textContent = Math.round(len);
+  $("npts").textContent = pts.length;
+}
+
+function buildPath() {
+  pathMarkers.forEach((m) => map.removeLayer(m)); pathMarkers = [];
+  data.path.forEach((p, i) => {
+    const m = L.marker(p, { icon: small, draggable: true }).addTo(map);
+    m.on("drag", (e) => { data.path[i] = [e.latlng.lat, e.latlng.lng]; redraw(); });
+    m.on("contextmenu", () => { data.path.splice(i, 1); buildPath(); });
+    pathMarkers.push(m);
+  });
+  redraw();
+}
+
+function buildStops() {
+  stopMarkers.forEach((m) => map.removeLayer(m)); stopMarkers = [];
+  const box = $("stops"); box.innerHTML = "<h4>Paradas</h4>";
+  data.stops.forEach((s, i) => {
+    const m = L.marker([s.lat, s.lon], { icon: stopIcon(s.critical), draggable: true }).addTo(map).bindTooltip(String(s.name).replace(/[<>&]/g, ""));
+    m.on("dragend", (e) => { s.lat = +e.target.getLatLng().lat.toFixed(6); s.lon = +e.target.getLatLng().lng.toFixed(6); });
+    m.on("contextmenu", () => { data.stops.splice(i, 1); buildStops(); });
+    stopMarkers.push(m);
+    const d = document.createElement("div"); d.className = "stop";
+    d.innerHTML = `
+      <input type="text" data-k="name">
+      <label>id <input type="text" data-k="id"></label>
+      <label>Parada (s) <input type="number" min="0" data-k="dwell_s"></label>
+      <label><input type="checkbox" data-k="critical"> Parada crítica (alto fluxo)</label>
+      <label>Extra (s) <input type="number" min="0" data-k="extra_s"></label>
+      <label>Extra no pico (s) <input type="number" min="0" data-k="peak_extra_s"></label>
+      <button>Remover</button>`;
+    // valores via DOM (não via HTML) para nomes com aspas/acentos não quebrarem a página
+    const defaults = { dwell_s: 15, extra_s: 30, peak_extra_s: 45 };
+    d.querySelectorAll("input").forEach((inp) => {
+      const k = inp.dataset.k;
+      if (inp.type === "checkbox") inp.checked = !!s[k];
+      else inp.value = s[k] ?? defaults[k] ?? "";
+      inp.onchange = () => {
+        s[k] = inp.type === "checkbox" ? inp.checked : inp.type === "number" ? +inp.value : inp.value;
+        if (k === "critical" || k === "name") buildStops();
+      };
+    });
+    d.querySelector("button").onclick = () => { data.stops.splice(i, 1); buildStops(); };
+    box.appendChild(d);
+  });
+}
+
+function setMode(m) {
+  mode = m;
+  $("mPath").classList.toggle("on", m === "path");
+  $("mStop").classList.toggle("on", m === "stop");
+}
+
+map.on("click", (e) => {
+  if (!data) return;
+  const p = [+e.latlng.lat.toFixed(6), +e.latlng.lng.toFixed(6)];
+  if (mode === "path") { data.path.push(p); buildPath(); }
+  else {
+    const name = prompt("Nome da parada:"); if (!name) return;
+    let id = name.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "parada";
+    const base = id; for (let n = 2; data.stops.some((s) => s.id === id); n++) id = `${base}-${n}`;
+    data.stops.push({ id, name, lat: p[0], lon: p[1], dwell_s: 15 }); buildStops();
+  }
+});
+
+$("mPath").onclick = () => setMode("path");
+$("mStop").onclick = () => setMode("stop");
+$("undo").onclick = () => { data.path.pop(); buildPath(); };
+$("clear").onclick = () => {
+  const b = $("clear");
+  if (b.dataset.armed) { delete b.dataset.armed; b.textContent = "Limpar trajeto"; data.path = []; buildPath(); return; }
+  b.dataset.armed = 1; b.textContent = "Clique de novo p/ confirmar";
+  setTimeout(() => { delete b.dataset.armed; b.textContent = "Limpar trajeto"; }, 3000);
+};
+$("cruise").onchange = (e) => { data.config.cruise_speed_kmh = +e.target.value; };
+
+function payload() {
+  const clean = { ...data, stops: data.stops.map(({ s, offroute_m, _peak, ...rest }) => rest) };
+  delete clean.length_m; delete clean.warnings;
+  return clean;
+}
+
+function showWarnings(list) {
+  const ul = $("warn"); ul.innerHTML = "";
+  (list || []).forEach((w) => { const li = document.createElement("li"); li.textContent = w; ul.appendChild(li); });
+}
+
+$("save").onclick = async () => {
+  const msg = $("msg");
+  let route;
+  try { route = new Route(payload()); }                     // mesma validação do servidor, antes de enviar
+  catch (e) { msg.textContent = "❌ " + e.message; return; }
+  showWarnings(route.warnings);
+  msg.textContent = "Salvando…";
+  const { data: sess } = await sb.auth.getSession();
+  if (!sess.session) { msg.textContent = "❌ Sessão expirada. Entre de novo."; return showLogin(); }
+  try {
+    const r = await fetch(`${SUPABASE_URL.replace(/\/$/, "")}/functions/v1/save-route`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", apikey: SUPABASE_KEY, Authorization: `Bearer ${sess.session.access_token}` },
+      body: JSON.stringify(payload()),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (r.ok) { msg.textContent = `✅ Rota salva (${body.length_m} m). Os apps já recebem a nova rota.`; showWarnings(body.warnings); }
+    else msg.textContent = "❌ " + (body.error || "Erro " + r.status);
+  } catch (e) { msg.textContent = "❌ Sem conexão com o servidor."; }
+};
+
+$("dl").onclick = () => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(payload(), null, 2)], { type: "application/json" }));
+  a.download = "route.json"; a.click();
+};
+
+// ---------------------------------------------------------------- login
+function showLogin() { $("login").style.display = "block"; $("editor").style.display = "none"; }
+
+async function openEditor() {
+  $("login").style.display = "none"; $("editor").style.display = "block"; $("err").textContent = "";
+  const { data: row, error } = await sb.from("route").select("data").eq("id", 1).maybeSingle();
+  if (error) { $("err").textContent = "Não consegui ler a rota: " + error.message; return; }
+  data = row?.data ? structuredClone(row.data) : structuredClone(EMPTY);
+  data.config = data.config || {};
+  data.path ||= []; data.stops ||= [];
+  $("cruise").value = data.config.cruise_speed_kmh ?? 18;
+  if (data.path[0]) map.setView(data.path[0], 16);
+  buildPath(); buildStops();
+  try { showWarnings(new Route(payload()).warnings); } catch (e) { /* rota nova/incompleta */ }
+}
+
+$("login").onsubmit = async (ev) => {
+  ev.preventDefault();
+  $("loginErr").textContent = "";
+  const { error } = await sb.auth.signInWithPassword({ email: $("email").value.trim(), password: $("pass").value });
+  if (error) { $("loginErr").textContent = "Não deu para entrar: " + error.message; return; }
+  $("pass").value = "";
+  openEditor();
+};
+$("logout").onclick = async () => { await sb.auth.signOut(); data = null; showLogin(); };
+
+if (!isConfigured(SUPABASE_URL, SUPABASE_KEY)) {
+  $("err").textContent = "Configure o web/config.js com a URL e a chave do seu projeto Supabase (veja docs/SUPABASE.md).";
+} else {
+  sb = createClientFor(SUPABASE_URL, SUPABASE_KEY, { auth: { persistSession: true, autoRefreshToken: true } });
+  const { data: sess } = await sb.auth.getSession();
+  sess.session ? openEditor() : showLogin();
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fantasmão — Editor de rota</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  body { margin:0; font-family:system-ui, sans-serif; display:flex; height:100vh; }
+  #side { width:320px; padding:12px; overflow:auto; background:#f8fafc; border-right:1px solid #ddd; font-size:14px; }
+  #map { flex:1; }
+  button { padding:7px 10px; margin:2px 0; cursor:pointer; }
+  button.on { background:#0ea5e9; color:#fff; border:none; }
+  .stop { border:1px solid #ddd; border-radius:8px; padding:6px; margin:6px 0; background:#fff; }
+  .stop input[type=text], .stop input[type=number] { width:100%; margin:2px 0; }
+  @media (max-width:700px){ body{flex-direction:column} #side{width:100%; height:45vh} }
+</style>
+</head>
+<body>
+<div id="side">
+  <h3 style="margin:4px 0">Editor de rota</h3>
+  <p style="color:#555;margin:4px 0">Clique no mapa para adicionar. Arraste para mover. Clique com o botão direito (ou toque longo) para apagar.</p>
+  <div>
+    <button id="mPath" class="on">✏️ Trajeto</button>
+    <button id="mStop">🚏 Paradas</button>
+    <button id="undo">↶ Desfazer ponto</button>
+    <button id="clear">Limpar trajeto</button>
+  </div>
+  <p>Comprimento: <b id="len">0</b> m · pontos: <b id="npts">0</b></p>
+  <label>Velocidade média (km/h) <input id="cruise" type="number" step="0.5" style="width:70px"></label>
+  <div id="stops"></div>
+  <hr>
+  <label>Chave admin <input id="key" type="password" placeholder="ADMIN_KEY do servidor" style="width:150px"></label><br>
+  <button id="save" style="margin-top:6px">💾 Salvar no servidor</button>
+  <button id="dl">⬇ Baixar route.json</button>
+  <p id="msg"></p>
+  <ul id="warn" style="color:#b45309;padding-left:18px"></ul>
+</div>
+<div id="map"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+let data, mode = "path", pathMarkers = [], stopMarkers = [], line;
+const map = L.map("map");
+L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 20, attribution: "© OpenStreetMap" }).addTo(map);
+const small = L.divIcon({ className: "", html: '<div style="width:12px;height:12px;border-radius:50%;background:#0ea5e9;border:2px solid #fff"></div>', iconSize: [12, 12], iconAnchor: [6, 6] });
+const stopIcon = c => L.divIcon({ className: "", html: `<div style="font-size:22px">${c ? "🟧" : "🚏"}</div>`, iconSize: [24, 24], iconAnchor: [12, 12] });
+
+function hav(a, b) { const R = 6371000, r = Math.PI / 180, dl = (b[0]-a[0])*r, dn = (b[1]-a[1])*r;
+  const x = Math.sin(dl/2)**2 + Math.cos(a[0]*r)*Math.cos(b[0]*r)*Math.sin(dn/2)**2; return 2*R*Math.asin(Math.sqrt(x)); }
+
+function redraw() {
+  const pts = data.path;
+  if (line) map.removeLayer(line);
+  line = L.polyline(pts.length ? [...pts, pts[0]] : [], { color: "#0ea5e9", weight: 4 }).addTo(map);
+  let len = 0; for (let i = 0; i < pts.length; i++) len += hav(pts[i], pts[(i+1) % pts.length]);
+  document.getElementById("len").textContent = Math.round(len);
+  document.getElementById("npts").textContent = pts.length;
+}
+
+function buildPath() {
+  pathMarkers.forEach(m => map.removeLayer(m)); pathMarkers = [];
+  data.path.forEach((p, i) => {
+    const m = L.marker(p, { icon: small, draggable: true }).addTo(map);
+    m.on("drag", e => { data.path[i] = [e.latlng.lat, e.latlng.lng]; redraw(); });
+    m.on("contextmenu", () => { data.path.splice(i, 1); buildPath(); });
+    pathMarkers.push(m);
+  });
+  redraw();
+}
+
+function buildStops() {
+  stopMarkers.forEach(m => map.removeLayer(m)); stopMarkers = [];
+  const box = document.getElementById("stops"); box.innerHTML = "<h4>Paradas (na ordem do trajeto)</h4>";
+  data.stops.forEach((s, i) => {
+    const m = L.marker([s.lat, s.lon], { icon: stopIcon(s.critical), draggable: true }).addTo(map).bindTooltip(String(s.name).replace(/[<>&]/g, ""));
+    m.on("dragend", e => { s.lat = +e.target.getLatLng().lat.toFixed(6); s.lon = +e.target.getLatLng().lng.toFixed(6); });
+    m.on("contextmenu", () => { data.stops.splice(i, 1); buildStops(); });
+    stopMarkers.push(m);
+    const d = document.createElement("div"); d.className = "stop";
+    d.innerHTML = `
+      <input type="text" data-k="name">
+      <label>id <input type="text" data-k="id"></label>
+      <label>Parada (s) <input type="number" min="0" data-k="dwell_s"></label>
+      <label><input type="checkbox" data-k="critical"> Parada crítica (alto fluxo)</label>
+      <label>Extra (s) <input type="number" min="0" data-k="extra_s"></label>
+      <label>Extra no pico (s) <input type="number" min="0" data-k="peak_extra_s"></label>
+      <button>Remover</button>`;
+    // valores via DOM (não via HTML) para nomes com aspas/acentos não quebrarem a página
+    const defaults = { dwell_s: 15, extra_s: 30, peak_extra_s: 45 };
+    d.querySelectorAll("input").forEach(inp => {
+      const k = inp.dataset.k;
+      if (inp.type === "checkbox") inp.checked = !!s[k];
+      else inp.value = s[k] ?? defaults[k] ?? "";
+    });
+    d.querySelectorAll("input").forEach(inp => inp.onchange = () => {
+      const k = inp.dataset.k;
+      s[k] = inp.type === "checkbox" ? inp.checked : inp.type === "number" ? +inp.value : inp.value;
+      if (k === "critical" || k === "name") buildStops();
+    });
+    d.querySelector("button").onclick = () => { data.stops.splice(i, 1); buildStops(); };
+    box.appendChild(d);
+  });
+}
+
+function setMode(m) {
+  mode = m;
+  document.getElementById("mPath").classList.toggle("on", m === "path");
+  document.getElementById("mStop").classList.toggle("on", m === "stop");
+}
+
+map.on("click", e => {
+  const p = [+e.latlng.lat.toFixed(6), +e.latlng.lng.toFixed(6)];
+  if (mode === "path") { data.path.push(p); buildPath(); }
+  else {
+    const name = prompt("Nome da parada:"); if (!name) return;
+    const id = name.toLowerCase().normalize("NFD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    data.stops.push({ id, name, lat: p[0], lon: p[1], dwell_s: 15 }); buildStops();
+  }
+});
+
+document.getElementById("mPath").onclick = () => setMode("path");
+document.getElementById("mStop").onclick = () => setMode("stop");
+document.getElementById("undo").onclick = () => { data.path.pop(); buildPath(); };
+document.getElementById("clear").onclick = () => { if (confirmClear()) { data.path = []; buildPath(); } };
+function confirmClear() { const b = document.getElementById("clear"); if (b.dataset.armed) { delete b.dataset.armed; b.textContent = "Limpar trajeto"; return true; }
+  b.dataset.armed = 1; b.textContent = "Clique de novo p/ confirmar"; setTimeout(() => { delete b.dataset.armed; b.textContent = "Limpar trajeto"; }, 3000); return false; }
+document.getElementById("cruise").onchange = e => { data.config.cruise_speed_kmh = +e.target.value; };
+
+function payload() {
+  const clean = { ...data, stops: data.stops.map(({ s, offroute_m, ...rest }) => rest) };
+  delete clean.length_m; delete clean.warnings; return clean;
+}
+document.getElementById("save").onclick = async () => {
+  const msg = document.getElementById("msg");
+  if (data.path.length < 3) { msg.textContent = "O trajeto precisa de ao menos 3 pontos."; return; }
+  const ids = data.stops.map(s => s.id);
+  if (new Set(ids).size !== ids.length) { msg.textContent = "Há paradas com o mesmo id."; return; }
+  const key = document.getElementById("key").value;
+  try { sessionStorage.setItem("fantasmao_admin", key); } catch (e) {}
+  const r = await fetch("/api/route", { method: "PUT", headers: { "Content-Type": "application/json", "X-Admin-Key": key }, body: JSON.stringify(payload()) });
+  const body = await r.json().catch(() => ({}));
+  if (r.ok) { msg.textContent = "✅ Rota salva (" + body.length_m + " m)"; showWarnings(body.warnings); }
+  else msg.textContent = "❌ " + (r.status === 401 ? "Chave admin errada" : (body.detail || "Erro " + r.status));
+};
+document.getElementById("dl").onclick = () => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(payload(), null, 2)], { type: "application/json" }));
+  a.download = "route.json"; a.click();
+};
+
+function showWarnings(list) {
+  const ul = document.getElementById("warn"); ul.innerHTML = "";
+  (list || []).forEach(w => { const li = document.createElement("li"); li.textContent = w; ul.appendChild(li); });
+}
+
+(async () => {
+  try { document.getElementById("key").value = sessionStorage.getItem("fantasmao_admin") || ""; } catch (e) {}
+  data = await (await fetch("/api/route")).json();
+  showWarnings(data.warnings);
+  data.config = data.config || {};
+  document.getElementById("cruise").value = data.config.cruise_speed_kmh ?? 18;
+  map.setView(data.path[0] || [-5.0567, -42.7970], 16);
+  buildPath(); buildStops();
+})();
+</script>
+</body>
+</html>

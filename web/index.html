@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0f172a">
+<title>Fantasmão UFPI — Onde está o circular?</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --txt:#e2e8f0; --mut:#94a3b8; --ok:#22c55e; --warn:#f59e0b; --bad:#ef4444; --acc:#38bdf8; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui, sans-serif; background:var(--bg); color:var(--txt); display:flex; flex-direction:column; height:100vh; height:100dvh; }
+  header { padding:12px 16px; background:var(--card); display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  header h1 { margin:0; font-size:18px; }
+  header small { color:var(--mut); }
+  #hero { padding:14px 16px; display:flex; gap:12px; align-items:center; }
+  select { flex:1; min-width:0; padding:10px; border-radius:10px; background:var(--card); color:var(--txt); border:1px solid #334155; font-size:15px; }
+  #eta { min-width:110px; text-align:center; background:var(--card); border-radius:12px; padding:8px; }
+  #eta b { display:block; font-size:34px; line-height:1; color:var(--acc); }
+  #eta span { font-size:12px; color:var(--mut); }
+  #map { flex:1; min-height:240px; }
+  #list { max-height:34vh; overflow:auto; padding:6px 16px 16px; }
+  #msg { padding:10px 16px; background:#78350f; color:#fde68a; font-size:14px; display:none; }
+  .row { cursor:pointer; display:flex; justify-content:space-between; padding:8px 0; border-bottom:1px solid #334155; font-size:14px; }
+  .row.sel { color:var(--acc); font-weight:600; }
+  .crit { font-size:11px; color:var(--warn); margin-left:6px; }
+  .pill { font-size:11px; padding:2px 8px; border-radius:99px; white-space:nowrap; }
+  .ok { background:#14532d; color:#bbf7d0; } .warn { background:#78350f; color:#fde68a; } .bad { background:#7f1d1d; color:#fecaca; }
+  .live { background:#0c4a6e; color:#bae6fd; }
+  a { color:var(--acc); }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>👻 Fantasmão UFPI</h1>
+    <small id="status">Conectando…</small>
+  </div>
+  <span id="conn" class="pill live">conectando…</span>
+</header>
+<div id="msg"></div>
+
+<div id="hero">
+  <select id="stopSel" aria-label="Sua parada"></select>
+  <div id="eta" aria-live="polite"><b id="etaNum">--</b><span id="etaTxt">min</span></div>
+</div>
+
+<div id="map"></div>
+<div id="list"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script type="module">
+import { SUPABASE_URL, SUPABASE_KEY } from "./config.js";
+import { createLive, isConfigured } from "./lib/live.js";
+import { bestForStop, deriveVehicles, fmtEta as fmt, statusTone, stopsByPass } from "./lib/view.js";
+
+const RERENDER_MS = 5000;          // a contagem regressiva anda mesmo entre as atualizações do ônibus
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+let map, routeLine, busMarkers = {}, stopMarkers = {};
+let drawnRoute = null;                 // Route cuja geometria já está no mapa
+let selected = null, live = null, firstFit = true;
+try { selected = localStorage.getItem("fantasmao_stop"); } catch (e) {}
+
+const busIcon = L.divIcon({ html: "🚌", className: "", iconSize: [28, 28], iconAnchor: [14, 14] });
+
+function showMsg(html) { const m = $("msg"); m.innerHTML = html; m.style.display = html ? "block" : "none"; }
+
+function setConn(c) {
+  const el = $("conn");
+  const map_ = { live: ["ao vivo", "ok"], connecting: ["conectando…", "live"], reconnecting: ["reconectando…", "warn"], offline: ["offline", "bad"] };
+  const [txt, cls] = map_[c] || map_.offline;
+  el.textContent = txt; el.className = "pill " + cls;
+}
+
+function initMap() {
+  map = L.map("map").setView([-5.0567, -42.7970], 15);
+  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" }).addTo(map);
+  $("stopSel").onchange = () => choose($("stopSel").value);
+  $("list").addEventListener("click", (e) => { const row = e.target.closest(".row"); if (row) choose(row.dataset.id); });
+}
+
+function drawRoute(route) {
+  if (drawnRoute === route) return;
+  drawnRoute = route;
+  if (routeLine) map.removeLayer(routeLine);
+  Object.values(stopMarkers).forEach((m) => map.removeLayer(m));
+  stopMarkers = {};
+  routeLine = L.polyline(route.path, { color: "#38bdf8", weight: 4, opacity: 0.7 }).addTo(map);
+  if (firstFit) { map.fitBounds(routeLine.getBounds(), { padding: [20, 20] }); firstFit = false; }
+
+  const sel = $("stopSel");
+  sel.innerHTML = "";
+  for (const st of route.stops) {
+    sel.add(new Option(st.name + (st.critical ? " ⚠" : ""), st.id));
+    stopMarkers[st.id] = L.circleMarker([st.lat, st.lon], { radius: 7, color: st.critical ? "#f59e0b" : "#e2e8f0", fillOpacity: 0.9 })
+      .addTo(map).bindTooltip(esc(st.name)).on("click", () => choose(st.id));
+  }
+  if (!selected || !route.stops.some((s) => s.id === selected)) selected = route.stops[0].id;
+  sel.value = selected;
+}
+
+function choose(id) {
+  selected = id;
+  $("stopSel").value = id;
+  try { localStorage.setItem("fantasmao_stop", id); } catch (e) {}
+  render();
+}
+
+function render() {
+  if (!live) return;
+  const st = live.state;
+  if (!st.ready) return;
+  const status = $("status");
+
+  if (!st.route) { showMsg(esc(st.routeError || "Sem rota.")); status.textContent = ""; return; }
+  showMsg("");
+  drawRoute(st.route);
+  const route = st.route;
+
+  const vs = deriveVehicles(route, st.vehicles.values(), Date.now() / 1000);
+  const best = bestForStop(vs, selected); // o veículo que chega primeiro à parada escolhida
+  for (const v of vs) {
+    if (v.lat != null) {
+      if (!busMarkers[v.id]) busMarkers[v.id] = L.marker([v.lat, v.lon], { icon: busIcon }).addTo(map);
+      busMarkers[v.id].setLatLng([v.lat, v.lon])
+        .bindTooltip(`${esc(v.id)} · ${(v.speed_kmh ?? 0).toFixed(0)} km/h · ${v.sats ?? "?"} sat`);
+      busMarkers[v.id].setOpacity(v.vstatus === "ok" || v.vstatus === "fora da rota" ? 1 : 0.35);
+    }
+  }
+  for (const id of Object.keys(busMarkers)) {
+    if (!vs.some((v) => v.id === id)) { map.removeLayer(busMarkers[id]); delete busMarkers[id]; }
+  }
+
+  if (!vs.length) {
+    status.innerHTML = '<span class="pill bad">Nenhum veículo transmitindo</span>';
+  } else {
+    const v = best?.v ?? vs[0];
+    const cls = statusTone(v.vstatus);
+    const quando = v.age == null ? "aguardando GPS com boa precisão" : `atualizado há ${v.age}s`;
+    status.innerHTML = `<span class="pill ${cls}">${esc(v.vstatus)}</span> ${quando} · ${(v.speed_kmh ?? 0).toFixed(0)} km/h`;
+  }
+
+  const num = $("etaNum"), txt = $("etaTxt");
+  if (!best) { num.textContent = "--"; txt.textContent = "sem previsão"; }
+  else if (best.e.status === "na parada") { num.textContent = "🚏"; txt.textContent = "está na parada"; }
+  else { num.textContent = best.e.eta_min === 0 ? "<1" : best.e.eta_min; txt.textContent = `min · ${best.e.distance_m} m`; }
+
+  // lista de todas as paradas, na ordem em que o ônibus vai passar
+  const ref = best?.v ?? vs.find((v) => Object.keys(v.etas).length);
+  $("list").innerHTML = stopsByPass(route, ref).map((s) => `
+    <div class="row ${s.id === selected ? "sel" : ""}" data-id="${esc(s.id)}">
+      <span>${esc(s.name)}${s.critical ? '<span class="crit">alto fluxo</span>' : ""}</span>
+      <span>${ref ? fmt(ref.etas[s.id]) : "--"}</span>
+    </div>`).join("");
+}
+
+initMap();
+if (!isConfigured(SUPABASE_URL, SUPABASE_KEY)) {
+  $("status").textContent = "";
+  $("conn").style.display = "none";
+  showMsg("Configure o <b>web/config.js</b> com a URL e a chave do seu projeto Supabase (veja docs/SUPABASE.md).");
+} else {
+  live = createLive({ url: SUPABASE_URL, key: SUPABASE_KEY, onChange: render, onConnection: setConn });
+  live.start();
+  setInterval(render, RERENDER_MS);
+}
+</script>
+</body>
+</html>
