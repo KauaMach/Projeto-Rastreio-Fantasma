@@ -26,7 +26,7 @@ MODO NUVEM (Supabase, grátis, recomendado)            MODO LOCAL (sem internet 
 |---|---|
 | `firmware/fantasmao_tracker/` | Código do ESP32 DevKit V1 (Arduino). Edite só o `config.h` (modelo: `config.example.h`). |
 | `supabase/` | **Nuvem:** banco (`migrations/`) e funções (`functions/`: `ingest`, `alerts`, `save-route`) |
-| `web/` | **Nuvem:** app web (mapa + minutos, tempo real) e editor de rota. Publicar no Cloudflare Pages/Netlify. |
+| `web/` | **Nuvem:** app web (mapa + minutos, tempo real) e editor de rota. Publicar no Cloudflare Pages/Netlify ou rodar em outro PC: **[docs/WEB-OUTRO-PC.md](docs/WEB-OUTRO-PC.md)**. |
 | `mobile/` | **Nuvem:** app Android (Expo/React Native): mapa OSM, alerta de chegada, minha localização, widget |
 | `shared/` | Lógica de ETA em JavaScript (fonte única de funções, web e app), testada contra o Python |
 | `server/` | **Local:** API FastAPI + cálculo de ETA (`eta.py`) + app (`static/index.html`) + editor (`static/admin.html`) |

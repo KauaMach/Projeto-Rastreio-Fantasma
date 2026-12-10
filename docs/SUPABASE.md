@@ -155,6 +155,7 @@ curl -s "https://xxxxxxxx.supabase.co/rest/v1/fixes?select=*" -H "apikey: SUA_AN
 
 1. Edite **`web/config.js`**: `SUPABASE_URL` e `SUPABASE_KEY` (anon/publishable do passo 2).
 2. Teste local: `python -m http.server -d web 8080` → http://localhost:8080 (com o simulador rodando, o ônibus anda).
+   Para rodar em outro PC (Windows, por exemplo): [WEB-OUTRO-PC.md](WEB-OUTRO-PC.md).
 3. Publique a pasta `web/` (grátis, sem cartão), escolha **uma**:
    - **Cloudflare Pages:** painel Cloudflare → *Workers & Pages → Create → Pages → Upload assets* → arraste a pasta `web`.
    - **Netlify:** https://app.netlify.com/drop → arraste a pasta `web`.
